@@ -1,4 +1,4 @@
-// build_pak.js (docs/index.html & 動的アセット読み込み完全対応版)
+// build_pak.js (クォーテーションなしHTMLタグ・複数JS/CSS完全対応版)
 const fs = require('fs');
 const path = require('path');
 
@@ -17,11 +17,10 @@ const MIME_TYPES = {
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
   '.ttf': 'font/ttf',
+  '.eot': 'application/vnd.ms-fontobject',
   '.json': 'application/json',
   '.txt': 'text/plain',
-  '.xml': 'application/xml',
-  '.dat': 'application/octet-stream',
-  '.map': 'application/octet-stream'
+  '.xml': 'application/xml'
 };
 
 function walkDir(dir, baseDir = dir) {
@@ -40,7 +39,7 @@ function walkDir(dir, baseDir = dir) {
   return results;
 }
 
-// 1. docs/index.html を優先して検索（なければルートや他の場所の index.html）
+// 1. index.html を検索
 let indexPath = null;
 if (fs.existsSync('docs/index.html')) {
   indexPath = 'docs/index.html';
@@ -57,7 +56,6 @@ if (!indexPath) {
   process.exit(1);
 }
 
-console.log(`Target entry: ${indexPath}`);
 const rootDir = path.dirname(indexPath);
 const gameFiles = walkDir(rootDir, rootDir);
 
@@ -69,14 +67,14 @@ for (const file of gameFiles) {
   const ext = path.extname(file.relPath).toLowerCase();
   if (ext === '.js' || ext === '.css') {
     textMap[file.relPath] = fs.readFileSync(file.fullPath, 'utf8');
-  } else if (file.relPath.toLowerCase() !== 'index.html') {
+  } else if (file.relPath.toLowerCase() !== 'index.html' && file.relPath !== 'build_pak.js') {
     const mime = MIME_TYPES[ext] || 'application/octet-stream';
     const b64 = fs.readFileSync(file.fullPath).toString('base64');
     assetMap[file.relPath] = `data:${mime};base64,${b64}`;
   }
 }
 
-// 3. 静的文字列置換（CSS/JS内の明示的なパス）
+// 3. CSSとJS内のアセット参照パスをData URIに置換
 function replaceAssets(code) {
   const sortedPaths = Object.keys(assetMap).sort((a, b) => b.length - a.length);
   for (const relPath of sortedPaths) {
@@ -94,21 +92,35 @@ for (const key of Object.keys(textMap)) {
   textMap[key] = replaceAssets(textMap[key]);
 }
 
-// 4. HTMLの読み込みと外部CSS/JSのインライン化
+// 4. HTMLの読み込みと外部CSS/JSのインライン化（クォーテーションあり・なし両対応）
 let html = fs.readFileSync(indexPath, 'utf8');
 html = replaceAssets(html);
 
-html = html.replace(/<link[^>]+href=["']([^"']+\.css(?:\?[^"']*)?)["'][^>]*>/gi, (match, href) => {
-  const cleanHref = href.replace(/^\.?\//, '').split('?')[0];
-  return textMap[cleanHref] ? `<style>\n${textMap[cleanHref]}\n</style>` : match;
+html = html.replace(/<link\b[^>]*>/gi, (tag) => {
+  const m = tag.match(/\bhref\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i);
+  if (m) {
+    const rawHref = m[1] || m[2];
+    const cleanHref = rawHref.replace(/^\.?\//, '').split('?')[0];
+    if (textMap[cleanHref]) {
+      return `<style>\n${textMap[cleanHref]}\n</style>`;
+    }
+  }
+  return tag;
 });
 
-html = html.replace(/<script[^>]+src=["']([^"']+\.js(?:\?[^"']*)?)["'][^>]*><\/script>/gi, (match, src) => {
-  const cleanSrc = src.replace(/^\.?\//, '').split('?')[0];
-  return textMap[cleanSrc] ? `<script>\n${textMap[cleanSrc]}\n</script>` : match;
+html = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, (tag) => {
+  const m = tag.match(/\bsrc\s*=\s*(?:["']([^"']+)["']|([^\s>]+))/i);
+  if (m) {
+    const rawSrc = m[1] || m[2];
+    const cleanSrc = rawSrc.replace(/^\.?\//, '').split('?')[0];
+    if (textMap[cleanSrc]) {
+      return `<script>\n${textMap[cleanSrc]}\n</script>`;
+    }
+  }
+  return tag;
 });
 
-// 5. 動的パス解決（Image, Audio, fetch, XHR）＆ストレージ保護シムを注入
+// 5. 動的パス解決＆ストレージ保護シムを注入
 const runtimeShim = `<script>
 (function() {
   const ASSETS = ${JSON.stringify(assetMap)};
@@ -118,7 +130,6 @@ const runtimeShim = `<script>
     return ASSETS[clean] || url;
   }
 
-  // localStorage / sessionStorage 保護
   const _mem = {};
   const safeStore = {
     getItem: k => Object.prototype.hasOwnProperty.call(_mem, k) ? _mem[k] : null,
@@ -129,7 +140,6 @@ const runtimeShim = `<script>
   try { window.localStorage.getItem('t'); } catch (e) { Object.defineProperty(window, 'localStorage', { value: safeStore }); }
   try { window.sessionStorage.getItem('t'); } catch (e) { Object.defineProperty(window, 'sessionStorage', { value: safeStore }); }
 
-  // Image.src の動的フック
   const imgDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
   if (imgDesc && imgDesc.set) {
     Object.defineProperty(HTMLImageElement.prototype, 'src', {
@@ -138,7 +148,6 @@ const runtimeShim = `<script>
     });
   }
 
-  // Audio / HTMLMediaElement.src の動的フック
   const mediaDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
   if (mediaDesc && mediaDesc.set) {
     Object.defineProperty(HTMLMediaElement.prototype, 'src', {
@@ -149,14 +158,12 @@ const runtimeShim = `<script>
   const OrigAudio = window.Audio;
   window.Audio = function(src) { return new OrigAudio(src ? resolveAsset(src) : undefined); };
 
-  // fetch の動的フック（ステージJSON等の読み込み用）
   const origFetch = window.fetch;
   window.fetch = function(input, init) {
     if (typeof input === 'string') input = resolveAsset(input);
     return origFetch.call(this, input, init);
   };
 
-  // XMLHttpRequest の動的フック
   const origOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function(method, url, ...rest) {
     return origOpen.call(this, method, resolveAsset(url), ...rest);
@@ -176,5 +183,4 @@ const outName = `${repoName}.pak.mod`;
 
 fs.mkdirSync('dist', { recursive: true });
 fs.writeFileSync(path.join('dist', outName), html, 'utf8');
-console.log(`Successfully built dist/${outName} from ${rootDir}/ (${Buffer.byteLength(html, 'utf8')} bytes)`);
-
+console.log(`Successfully built dist/${outName} (${Buffer.byteLength(html, 'utf8')} bytes)`);
